@@ -1,0 +1,506 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-unauthorized (err u102))
+(define-constant err-invalid-amount (err u103))
+(define-constant err-already-exists (err u104))
+(define-constant err-invalid-status (err u105))
+(define-constant err-insufficient-funds (err u106))
+(define-constant err-payment-not-due (err u107))
+(define-constant err-dispute-period-ended (err u108))
+(define-constant err-already-released (err u109))
+
+
+(define-constant status-created u0)
+(define-constant status-funded u1)
+(define-constant status-work-submitted u2)
+(define-constant status-approved u3)
+(define-constant status-disputed u4)
+(define-constant status-resolved u5)
+(define-constant status-cancelled u6)
+
+(define-constant dispute-period u144)
+
+(define-constant milestone-status-pending u0)
+(define-constant milestone-status-submitted u1)
+(define-constant milestone-status-approved u2)
+
+(define-data-var next-project-id uint u1)
+(define-data-var platform-fee-rate uint u250)
+
+(define-map projects
+  { project-id: uint }
+  {
+    client: principal,
+    freelancer: principal,
+    amount: uint,
+    status: uint,
+    created-at: uint,
+    work-submitted-at: (optional uint),
+    approved-at: (optional uint),
+    dispute-started-at: (optional uint),
+    description: (string-ascii 500),
+    work-deliverable: (optional (string-ascii 1000))
+  }
+)
+
+(define-map project-payments
+  { project-id: uint }
+  {
+    total-deposited: uint,
+    freelancer-released: uint,
+    client-refunded: uint,
+    platform-fee-collected: uint
+  }
+)
+
+(define-map disputes
+  { project-id: uint }
+  {
+    initiated-by: principal,
+    reason: (string-ascii 500),
+    arbitrator: (optional principal),
+    resolution: (optional (string-ascii 500)),
+    resolved-at: (optional uint)
+  }
+)
+
+(define-map user-reputation
+  { user: principal }
+  {
+    completed-projects: uint,
+    total-disputes: uint,
+    disputes-won: uint,
+    rating-sum: uint,
+    rating-count: uint
+  }
+)
+
+(define-read-only (get-project (project-id uint))
+  (map-get? projects { project-id: project-id })
+)
+
+(define-read-only (get-project-payment (project-id uint))
+  (map-get? project-payments { project-id: project-id })
+)
+
+(define-read-only (get-dispute (project-id uint))
+  (map-get? disputes { project-id: project-id })
+)
+
+(define-read-only (get-user-reputation (user principal))
+  (default-to
+    { completed-projects: u0, total-disputes: u0, disputes-won: u0, rating-sum: u0, rating-count: u0 }
+    (map-get? user-reputation { user: user })
+  )
+)
+
+(define-read-only (get-platform-fee-rate)
+  (var-get platform-fee-rate)
+)
+
+(define-read-only (calculate-platform-fee (amount uint))
+  (/ (* amount (var-get platform-fee-rate)) u10000)
+)
+
+(define-read-only (get-next-project-id)
+  (var-get next-project-id)
+)
+
+(define-public (create-project (freelancer principal) (amount uint) (description (string-ascii 500)))
+  (let
+    (
+      (project-id (var-get next-project-id))
+      (current-block stacks-block-height)
+    )
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (not (is-eq tx-sender freelancer)) err-unauthorized)
+    
+    (map-set projects
+      { project-id: project-id }
+      {
+        client: tx-sender,
+        freelancer: freelancer,
+        amount: amount,
+        status: status-created,
+        created-at: current-block,
+        work-submitted-at: none,
+        approved-at: none,
+        dispute-started-at: none,
+        description: description,
+        work-deliverable: none
+      }
+    )
+    
+    (map-set project-payments
+      { project-id: project-id }
+      {
+        total-deposited: u0,
+        freelancer-released: u0,
+        client-refunded: u0,
+        platform-fee-collected: u0
+      }
+    )
+    
+    (var-set next-project-id (+ project-id u1))
+    (ok project-id)
+  )
+)
+
+(define-public (fund-project (project-id uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (payment (unwrap! (get-project-payment project-id) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get client project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-created) err-invalid-status)
+    (asserts! (is-eq (get total-deposited payment) u0) err-already-exists)
+    
+    (try! (stx-transfer? (get amount project) tx-sender (as-contract tx-sender)))
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project { status: status-funded })
+    )
+    
+    (map-set project-payments
+      { project-id: project-id }
+      (merge payment { total-deposited: (get amount project) })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (submit-work (project-id uint) (deliverable (string-ascii 1000)))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get freelancer project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-funded) err-invalid-status)
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project {
+        status: status-work-submitted,
+        work-submitted-at: (some current-block),
+        work-deliverable: (some deliverable)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (approve-work (project-id uint) (rating uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (payment (unwrap! (get-project-payment project-id) err-not-found))
+      (current-block stacks-block-height)
+      (platform-fee (calculate-platform-fee (get amount project)))
+      (freelancer-amount (- (get amount project) platform-fee))
+    )
+    (asserts! (is-eq tx-sender (get client project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-work-submitted) err-invalid-status)
+    (asserts! (<= rating u5) err-invalid-amount)
+    (asserts! (>= rating u1) err-invalid-amount)
+    
+    (try! (as-contract (stx-transfer? freelancer-amount tx-sender (get freelancer project))))
+    (try! (as-contract (stx-transfer? platform-fee tx-sender contract-owner)))
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project {
+        status: status-approved,
+        approved-at: (some current-block)
+      })
+    )
+    
+    (map-set project-payments
+      { project-id: project-id }
+      (merge payment {
+        freelancer-released: freelancer-amount,
+        platform-fee-collected: platform-fee
+      })
+    )
+    
+    (update-user-reputation (get freelancer project) true rating)
+    (ok true)
+  )
+)
+
+(define-public (initiate-dispute (project-id uint) (reason (string-ascii 500)))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (current-block stacks-block-height)
+    )
+    (asserts! (or (is-eq tx-sender (get client project)) (is-eq tx-sender (get freelancer project))) err-unauthorized)
+    (asserts! (is-eq (get status project) status-work-submitted) err-invalid-status)
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project {
+        status: status-disputed,
+        dispute-started-at: (some current-block)
+      })
+    )
+    
+    (map-set disputes
+      { project-id: project-id }
+      {
+        initiated-by: tx-sender,
+        reason: reason,
+        arbitrator: none,
+        resolution: none,
+        resolved-at: none
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (project-id uint) (favor-freelancer bool) (resolution (string-ascii 500)))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (payment (unwrap! (get-project-payment project-id) err-not-found))
+      (dispute (unwrap! (get-dispute project-id) err-not-found))
+      (current-block stacks-block-height)
+      (platform-fee (calculate-platform-fee (get amount project)))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get status project) status-disputed) err-invalid-status)
+    
+    (if favor-freelancer
+      (let ((freelancer-amount (- (get amount project) platform-fee)))
+        (try! (as-contract (stx-transfer? freelancer-amount tx-sender (get freelancer project))))
+        (try! (as-contract (stx-transfer? platform-fee tx-sender contract-owner)))
+        (map-set project-payments
+          { project-id: project-id }
+          (merge payment {
+            freelancer-released: freelancer-amount,
+            platform-fee-collected: platform-fee
+          })
+        )
+        (update-user-reputation (get freelancer project) true u3)
+      )
+      (begin
+        (try! (as-contract (stx-transfer? (get amount project) tx-sender (get client project))))
+        (map-set project-payments
+          { project-id: project-id }
+          (merge payment { client-refunded: (get amount project) })
+        )
+        (update-user-reputation (get freelancer project) false u1)
+      )
+    )
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project { status: status-resolved })
+    )
+    
+    (map-set disputes
+      { project-id: project-id }
+      (merge dispute {
+        arbitrator: (some tx-sender),
+        resolution: (some resolution),
+        resolved-at: (some current-block)
+      })
+    )
+    
+    (ok favor-freelancer)
+  )
+)
+
+(define-public (cancel-project (project-id uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (payment (unwrap! (get-project-payment project-id) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get client project)) err-unauthorized)
+    (asserts! (or (is-eq (get status project) status-created) (is-eq (get status project) status-funded)) err-invalid-status)
+    
+    (if (> (get total-deposited payment) u0)
+      (begin
+        (try! (as-contract (stx-transfer? (get total-deposited payment) tx-sender (get client project))))
+        (map-set project-payments
+          { project-id: project-id }
+          (merge payment { client-refunded: (get total-deposited payment) })
+        )
+      )
+      true
+    )
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project { status: status-cancelled })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (set-platform-fee-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u1000) err-invalid-amount)
+    (var-set platform-fee-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-private (update-user-reputation (user principal) (project-completed bool) (rating uint))
+  (let
+    (
+      (current-rep (get-user-reputation user))
+    )
+    (map-set user-reputation
+      { user: user }
+      {
+        completed-projects: (if project-completed (+ (get completed-projects current-rep) u1) (get completed-projects current-rep)),
+        total-disputes: (get total-disputes current-rep),
+        disputes-won: (get disputes-won current-rep),
+        rating-sum: (+ (get rating-sum current-rep) rating),
+        rating-count: (+ (get rating-count current-rep) u1)
+      }
+    )
+  )
+)
+
+(define-read-only (get-user-average-rating (user principal))
+  (let
+    (
+      (rep (get-user-reputation user))
+    )
+    (if (> (get rating-count rep) u0)
+      (/ (get rating-sum rep) (get rating-count rep))
+      u0
+    )
+  )
+)
+
+(define-map project-milestones
+  { project-id: uint, milestone-id: uint }
+  {
+    description: (string-ascii 300),
+    amount: uint,
+    status: uint,
+    submitted-at: (optional uint),
+    approved-at: (optional uint),
+    deliverable: (optional (string-ascii 500))
+  }
+)
+
+(define-map milestone-counters
+  { project-id: uint }
+  { total-milestones: uint, completed-milestones: uint }
+)
+
+
+
+(define-read-only (get-milestone (project-id uint) (milestone-id uint))
+  (map-get? project-milestones { project-id: project-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-milestone-counter (project-id uint))
+  (default-to { total-milestones: u0, completed-milestones: u0 }
+    (map-get? milestone-counters { project-id: project-id })
+  )
+)
+
+(define-public (add-milestone (project-id uint) (description (string-ascii 300)) (amount uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (counter (get-milestone-counter project-id))
+      (milestone-id (+ (get total-milestones counter) u1))
+    )
+    (asserts! (is-eq tx-sender (get client project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-created) err-invalid-status)
+    (asserts! (> amount u0) err-invalid-amount)
+    
+    (map-set project-milestones
+      { project-id: project-id, milestone-id: milestone-id }
+      {
+        description: description,
+        amount: amount,
+        status: milestone-status-pending,
+        submitted-at: none,
+        approved-at: none,
+        deliverable: none
+      }
+    )
+    
+    (map-set milestone-counters
+      { project-id: project-id }
+      { total-milestones: milestone-id, completed-milestones: (get completed-milestones counter) }
+    )
+    
+    (ok milestone-id)
+  )
+)
+
+(define-public (submit-milestone (project-id uint) (milestone-id uint) (deliverable (string-ascii 500)))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (milestone (unwrap! (get-milestone project-id milestone-id) err-not-found))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get freelancer project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-funded) err-invalid-status)
+    (asserts! (is-eq (get status milestone) milestone-status-pending) err-invalid-status)
+    
+    (map-set project-milestones
+      { project-id: project-id, milestone-id: milestone-id }
+      (merge milestone {
+        status: milestone-status-submitted,
+        submitted-at: (some current-block),
+        deliverable: (some deliverable)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (approve-milestone (project-id uint) (milestone-id uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (milestone (unwrap! (get-milestone project-id milestone-id) err-not-found))
+      (counter (get-milestone-counter project-id))
+      (current-block stacks-block-height)
+      (platform-fee (calculate-platform-fee (get amount milestone)))
+      (freelancer-amount (- (get amount milestone) platform-fee))
+    )
+    (asserts! (is-eq tx-sender (get client project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-funded) err-invalid-status)
+    (asserts! (is-eq (get status milestone) milestone-status-submitted) err-invalid-status)
+    
+    (try! (as-contract (stx-transfer? freelancer-amount tx-sender (get freelancer project))))
+    (try! (as-contract (stx-transfer? platform-fee tx-sender contract-owner)))
+    
+    (map-set project-milestones
+      { project-id: project-id, milestone-id: milestone-id }
+      (merge milestone {
+        status: milestone-status-approved,
+        approved-at: (some current-block)
+      })
+    )
+    
+    (map-set milestone-counters
+      { project-id: project-id }
+      (merge counter { completed-milestones: (+ (get completed-milestones counter) u1) })
+    )
+    
+    (ok true)
+  )
+)
