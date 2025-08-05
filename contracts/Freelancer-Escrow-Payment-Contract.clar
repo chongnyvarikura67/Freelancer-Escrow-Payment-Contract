@@ -25,6 +25,11 @@
 (define-constant milestone-status-submitted u1)
 (define-constant milestone-status-approved u2)
 
+(define-constant auto-release-delay u1008)
+(define-constant err-release-not-due (err u110))
+(define-constant err-already-auto-released (err u111))
+(define-constant status-auto-released u7)
+
 (define-data-var next-project-id uint u1)
 (define-data-var platform-fee-rate uint u250)
 
@@ -501,6 +506,116 @@
       (merge counter { completed-milestones: (+ (get completed-milestones counter) u1) })
     )
     
+    (ok true)
+  )
+)
+
+
+(define-map project-auto-release
+  { project-id: uint }
+  {
+    auto-release-due-at: (optional uint),
+    auto-released-at: (optional uint),
+    auto-release-enabled: bool
+  }
+)
+
+(define-read-only (get-auto-release-info (project-id uint))
+  (default-to
+    { auto-release-due-at: none, auto-released-at: none, auto-release-enabled: false }
+    (map-get? project-auto-release { project-id: project-id })
+  )
+)
+
+(define-read-only (is-auto-release-due (project-id uint))
+  (let
+    (
+      (auto-info (get-auto-release-info project-id))
+      (current-block stacks-block-height)
+    )
+    (match (get auto-release-due-at auto-info)
+      due-block (and (get auto-release-enabled auto-info) (>= current-block due-block))
+      false
+    )
+  )
+)
+
+(define-public (enable-auto-release (project-id uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (current-auto-info (get-auto-release-info project-id))
+    )
+    (asserts! (is-eq tx-sender (get client project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-funded) err-invalid-status)
+    
+    (map-set project-auto-release
+      { project-id: project-id }
+      (merge current-auto-info { auto-release-enabled: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (trigger-auto-release-deadline (project-id uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (auto-info (get-auto-release-info project-id))
+      (current-block stacks-block-height)
+      (due-block (+ current-block auto-release-delay))
+    )
+    (asserts! (is-eq tx-sender (get freelancer project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-work-submitted) err-invalid-status)
+    (asserts! (get auto-release-enabled auto-info) err-invalid-status)
+    
+    (map-set project-auto-release
+      { project-id: project-id }
+      (merge auto-info { auto-release-due-at: (some due-block) })
+    )
+    
+    (ok due-block)
+  )
+)
+
+(define-public (claim-auto-release (project-id uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (payment (unwrap! (get-project-payment project-id) err-not-found))
+      (auto-info (get-auto-release-info project-id))
+      (current-block stacks-block-height)
+      (platform-fee (calculate-platform-fee (get amount project)))
+      (freelancer-amount (- (get amount project) platform-fee))
+    )
+    (asserts! (is-eq tx-sender (get freelancer project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-work-submitted) err-invalid-status)
+    (asserts! (is-auto-release-due project-id) err-release-not-due)
+    (asserts! (is-none (get auto-released-at auto-info)) err-already-auto-released)
+    
+    (try! (as-contract (stx-transfer? freelancer-amount tx-sender (get freelancer project))))
+    (try! (as-contract (stx-transfer? platform-fee tx-sender contract-owner)))
+    
+    (map-set projects
+      { project-id: project-id }
+      (merge project { status: status-auto-released })
+    )
+    
+    (map-set project-payments
+      { project-id: project-id }
+      (merge payment {
+        freelancer-released: freelancer-amount,
+        platform-fee-collected: platform-fee
+      })
+    )
+    
+    (map-set project-auto-release
+      { project-id: project-id }
+      (merge auto-info { auto-released-at: (some current-block) })
+    )
+    
+    (update-user-reputation (get freelancer project) true u3)
     (ok true)
   )
 )
