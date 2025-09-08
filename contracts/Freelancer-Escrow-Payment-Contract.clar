@@ -30,6 +30,9 @@
 (define-constant err-already-auto-released (err u111))
 (define-constant status-auto-released u7)
 
+(define-constant min-attestations-for-badge u3)
+(define-constant skill-decay-blocks u5040)
+
 (define-data-var next-project-id uint u1)
 (define-data-var platform-fee-rate uint u250)
 
@@ -616,6 +619,143 @@
     )
     
     (update-user-reputation (get freelancer project) true u3)
+    (ok true)
+  )
+)
+
+
+(define-map user-skills
+  { user: principal, skill: (string-ascii 50) }
+  {
+    level: uint,
+    total-attestations: uint,
+    last-updated-at: uint,
+    verified-projects: uint,
+    badge-earned: bool
+  }
+)
+
+(define-map skill-attestations
+  { attestor: principal, attestee: principal, skill: (string-ascii 50) }
+  {
+    confidence-score: uint,
+    attested-at: uint,
+    project-context: (optional uint)
+  }
+)
+
+(define-map verified-attestors
+  { user: principal }
+  { verification-score: uint, total-attestations-given: uint }
+)
+
+(define-read-only (get-user-skill (user principal) (skill (string-ascii 50)))
+  (default-to
+    { level: u0, total-attestations: u0, last-updated-at: u0, verified-projects: u0, badge-earned: false }
+    (map-get? user-skills { user: user, skill: skill })
+  )
+)
+
+(define-read-only (get-skill-attestation (attestor principal) (attestee principal) (skill (string-ascii 50)))
+  (map-get? skill-attestations { attestor: attestor, attestee: attestee, skill: skill })
+)
+
+(define-read-only (get-attestor-status (user principal))
+  (default-to
+    { verification-score: u0, total-attestations-given: u0 }
+    (map-get? verified-attestors { user: user })
+  )
+)
+
+(define-read-only (can-attest-skill (attestor principal))
+  (let ((status (get-attestor-status attestor)))
+    (>= (get verification-score status) u10)
+  )
+)
+
+(define-read-only (calculate-skill-level (attestations uint) (verified-projects uint))
+  (+ (/ attestations u2) (* verified-projects u3))
+)
+
+(define-public (attest-skill (attestee principal) (skill (string-ascii 50)) (confidence uint) (project-id (optional uint)))
+  (let
+    (
+      (current-skill (get-user-skill attestee skill))
+      (current-block stacks-block-height)
+      (attestor-status (get-attestor-status tx-sender))
+    )
+    (asserts! (can-attest-skill tx-sender) err-unauthorized)
+    (asserts! (not (is-eq tx-sender attestee)) err-unauthorized)
+    (asserts! (and (>= confidence u1) (<= confidence u5)) err-invalid-amount)
+    (asserts! (is-none (get-skill-attestation tx-sender attestee skill)) err-already-exists)
+    
+    (map-set skill-attestations
+      { attestor: tx-sender, attestee: attestee, skill: skill }
+      {
+        confidence-score: confidence,
+        attested-at: current-block,
+        project-context: project-id
+      }
+    )
+    
+    (let ((new-attestations (+ (get total-attestations current-skill) u1)))
+      (map-set user-skills
+        { user: attestee, skill: skill }
+        {
+          level: (calculate-skill-level new-attestations (get verified-projects current-skill)),
+          total-attestations: new-attestations,
+          last-updated-at: current-block,
+          verified-projects: (get verified-projects current-skill),
+          badge-earned: (>= new-attestations min-attestations-for-badge)
+        }
+      )
+    )
+    
+    (map-set verified-attestors
+      { user: tx-sender }
+      {
+        verification-score: (get verification-score attestor-status),
+        total-attestations-given: (+ (get total-attestations-given attestor-status) u1)
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (earn-skill-badge (project-id uint) (skill (string-ascii 50)))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (current-skill (get-user-skill tx-sender skill))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get freelancer project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-approved) err-invalid-status)
+    (asserts! (>= (get total-attestations current-skill) min-attestations-for-badge) err-unauthorized)
+    
+    (let ((new-verified-projects (+ (get verified-projects current-skill) u1)))
+      (map-set user-skills
+        { user: tx-sender, skill: skill }
+        (merge current-skill {
+          verified-projects: new-verified-projects,
+          level: (calculate-skill-level (get total-attestations current-skill) new-verified-projects),
+          last-updated-at: current-block,
+          badge-earned: true
+        })
+      )
+    )
+    
+    (map-set verified-attestors
+      { user: tx-sender }
+      (let ((current-status (get-attestor-status tx-sender)))
+        {
+          verification-score: (+ (get verification-score current-status) u5),
+          total-attestations-given: (get total-attestations-given current-status)
+        }
+      )
+    )
+    
     (ok true)
   )
 )
