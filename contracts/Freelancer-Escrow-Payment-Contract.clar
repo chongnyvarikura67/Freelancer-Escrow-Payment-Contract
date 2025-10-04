@@ -33,6 +33,13 @@
 (define-constant min-attestations-for-badge u3)
 (define-constant skill-decay-blocks u5040)
 
+
+(define-constant time-lock-minimum u144)
+(define-constant err-time-lock-active (err u112))
+(define-constant err-insufficient-signers (err u113))
+(define-constant err-allocation-depleted (err u114))
+(define-constant err-signature-exists (err u115))
+
 (define-data-var next-project-id uint u1)
 (define-data-var platform-fee-rate uint u250)
 
@@ -757,5 +764,122 @@
     )
     
     (ok true)
+  )
+)
+
+
+(define-map budget-allocations
+  { allocation-id: uint }
+  {
+    client: principal,
+    total-budget: uint,
+    remaining-budget: uint,
+    unlock-timestamp: uint,
+    required-signatures: uint,
+    current-signatures: uint,
+    is-active: bool,
+    created-at: uint
+  }
+)
+
+(define-map allocation-signers
+  { allocation-id: uint, signer: principal }
+  { has-signed: bool, signed-at: (optional uint) }
+)
+
+(define-data-var next-allocation-id uint u1)
+
+(define-read-only (get-budget-allocation (allocation-id uint))
+  (map-get? budget-allocations { allocation-id: allocation-id })
+)
+
+(define-read-only (get-signer-status (allocation-id uint) (signer principal))
+  (default-to
+    { has-signed: false, signed-at: none }
+    (map-get? allocation-signers { allocation-id: allocation-id, signer: signer })
+  )
+)
+
+(define-read-only (is-allocation-unlocked (allocation-id uint))
+  (match (get-budget-allocation allocation-id)
+    allocation (>= stacks-block-height (get unlock-timestamp allocation))
+    false
+  )
+)
+
+(define-public (create-time-locked-allocation (budget uint) (lock-duration uint) (required-sigs uint))
+  (let
+    (
+      (allocation-id (var-get next-allocation-id))
+      (unlock-block (+ stacks-block-height lock-duration))
+    )
+    (asserts! (> budget u0) err-invalid-amount)
+    (asserts! (>= lock-duration time-lock-minimum) err-invalid-amount)
+    (asserts! (> required-sigs u0) err-invalid-amount)
+    
+    (map-set budget-allocations
+      { allocation-id: allocation-id }
+      {
+        client: tx-sender,
+        total-budget: budget,
+        remaining-budget: budget,
+        unlock-timestamp: unlock-block,
+        required-signatures: required-sigs,
+        current-signatures: u0,
+        is-active: true,
+        created-at: stacks-block-height
+      }
+    )
+    
+    (var-set next-allocation-id (+ allocation-id u1))
+    (ok allocation-id)
+  )
+)
+
+(define-public (authorize-allocation-signature (allocation-id uint) (signer principal))
+  (let
+    (
+      (allocation (unwrap! (get-budget-allocation allocation-id) err-not-found))
+      (signer-status (get-signer-status allocation-id signer))
+    )
+    (asserts! (is-eq tx-sender (get client allocation)) err-unauthorized)
+    (asserts! (get is-active allocation) err-invalid-status)
+    (asserts! (not (get has-signed signer-status)) err-signature-exists)
+    
+    (map-set allocation-signers
+      { allocation-id: allocation-id, signer: signer }
+      { has-signed: true, signed-at: (some stacks-block-height) }
+    )
+    
+    (map-set budget-allocations
+      { allocation-id: allocation-id }
+      (merge allocation { current-signatures: (+ (get current-signatures allocation) u1) })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (claim-time-locked-funds (allocation-id uint) (claim-amount uint))
+  (let
+    (
+      (allocation (unwrap! (get-budget-allocation allocation-id) err-not-found))
+      (signer-status (get-signer-status allocation-id tx-sender))
+    )
+    (asserts! (get has-signed signer-status) err-unauthorized)
+    (asserts! (is-allocation-unlocked allocation-id) err-time-lock-active)
+    (asserts! (>= (get current-signatures allocation) (get required-signatures allocation)) err-insufficient-signers)
+    (asserts! (<= claim-amount (get remaining-budget allocation)) err-allocation-depleted)
+    (asserts! (get is-active allocation) err-invalid-status)
+    
+    (map-set budget-allocations
+      { allocation-id: allocation-id }
+      (merge allocation {
+        remaining-budget: (- (get remaining-budget allocation) claim-amount),
+        is-active: (> (- (get remaining-budget allocation) claim-amount) u0)
+      })
+    )
+    
+    (ok claim-amount)
   )
 )
