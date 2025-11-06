@@ -40,6 +40,13 @@
 (define-constant err-allocation-depleted (err u114))
 (define-constant err-signature-exists (err u115))
 
+(define-constant min-pool-stake u500000)
+(define-constant insurance-coverage-ratio u50)
+(define-constant err-insufficient-stake (err u116))
+(define-constant err-already-insured (err u117))
+(define-constant err-claim-not-eligible (err u118))
+(define-constant min-dispute-duration u72)
+
 (define-data-var next-project-id uint u1)
 (define-data-var platform-fee-rate uint u250)
 
@@ -881,5 +888,108 @@
     )
     
     (ok claim-amount)
+  )
+)
+
+(define-map insurance-pool-members
+  { member: principal }
+  { stake-amount: uint, joined-at: uint, claims-filed: uint, claims-approved: uint }
+)
+
+(define-map project-insurance
+  { project-id: uint }
+  { premium-paid: uint, insured-amount: uint, is-insured: bool, pool-contribution: uint }
+)
+
+(define-data-var total-pool-stake uint u0)
+(define-data-var total-pool-reserves uint u0)
+
+(define-read-only (get-pool-member (member principal))
+  (map-get? insurance-pool-members { member: member })
+)
+
+(define-read-only (get-project-insurance (project-id uint))
+  (default-to
+    { premium-paid: u0, insured-amount: u0, is-insured: false, pool-contribution: u0 }
+    (map-get? project-insurance { project-id: project-id })
+  )
+)
+
+(define-read-only (calculate-insurance-premium (amount uint) (user principal))
+  (let
+    (
+      (base-premium (/ (* amount u200) u10000))
+      (user-rep (get-user-reputation user))
+      (reputation-discount (if (> (get completed-projects user-rep) u5) u50 u0))
+    )
+    (- base-premium (/ (* base-premium reputation-discount) u100))
+  )
+)
+
+(define-read-only (get-pool-health)
+  { total-stake: (var-get total-pool-stake), total-reserves: (var-get total-pool-reserves) }
+)
+
+(define-public (join-insurance-pool (stake-amount uint))
+  (let ((current-member (get-pool-member tx-sender)))
+    (asserts! (>= stake-amount min-pool-stake) err-insufficient-stake)
+    (asserts! (is-none current-member) err-already-exists)
+    
+    (try! (stx-transfer? stake-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set insurance-pool-members
+      { member: tx-sender }
+      { stake-amount: stake-amount, joined-at: stacks-block-height, claims-filed: u0, claims-approved: u0 }
+    )
+    
+    (var-set total-pool-stake (+ (var-get total-pool-stake) stake-amount))
+    (ok true)
+  )
+)
+
+(define-public (insure-project (project-id uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (premium (calculate-insurance-premium (get amount project) tx-sender))
+      (coverage (/ (* (get amount project) insurance-coverage-ratio) u100))
+    )
+    (asserts! (is-eq tx-sender (get freelancer project)) err-unauthorized)
+    (asserts! (is-eq (get status project) status-funded) err-invalid-status)
+    (asserts! (not (get is-insured (get-project-insurance project-id))) err-already-insured)
+    
+    (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+    
+    (map-set project-insurance
+      { project-id: project-id }
+      { premium-paid: premium, insured-amount: coverage, is-insured: true, pool-contribution: premium }
+    )
+    
+    (var-set total-pool-reserves (+ (var-get total-pool-reserves) premium))
+    (ok coverage)
+  )
+)
+
+(define-public (claim-insurance-payout (project-id uint))
+  (let
+    (
+      (project (unwrap! (get-project project-id) err-not-found))
+      (insurance (get-project-insurance project-id))
+      (dispute-block (unwrap! (get dispute-started-at project) err-claim-not-eligible))
+      (elapsed-blocks (- stacks-block-height dispute-block))
+    )
+    (asserts! (is-eq tx-sender (get freelancer project)) err-unauthorized)
+    (asserts! (get is-insured insurance) err-claim-not-eligible)
+    (asserts! (is-eq (get status project) status-disputed) err-invalid-status)
+    (asserts! (>= elapsed-blocks min-dispute-duration) err-claim-not-eligible)
+    
+    (try! (as-contract (stx-transfer? (get insured-amount insurance) tx-sender (get freelancer project))))
+    
+    (map-set project-insurance
+      { project-id: project-id }
+      (merge insurance { is-insured: false })
+    )
+    
+    (ok (get insured-amount insurance))
   )
 )
